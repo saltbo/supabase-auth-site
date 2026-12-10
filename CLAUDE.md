@@ -12,11 +12,11 @@ Supabase Auth Site is a production-ready, fully configurable authentication port
 
 ### Build & Development
 ```bash
-npm run dev              # Start dev server on port 3000
-npm run build            # Production build
-npm run build:check      # Build + TypeScript check (no emit)
-npm run preview          # Preview production build
-npm test                 # Run vitest tests
+pnpm run dev              # Start dev server on port 3000
+pnpm run build            # Production build
+pnpm run build:check      # Build + TypeScript check (no emit)
+pnpm run preview          # Preview production build
+pnpm test                 # Run vitest tests
 ```
 
 ### Adding UI Components
@@ -243,6 +243,7 @@ Always use `uploadConfigToStorage()` - never upload config manually.
   - Auto-extracts root domain: `auth.example.com` → cookie domain `.example.com`
   - Enables cross-subdomain SSO automatically (auth.example.com ↔ app.example.com)
   - `localhost` → no domain attribute (current host only)
+  - Platform domains (`*.github.io`, `*.pages.dev`, `*.vercel.app`, ...) → no domain attribute, because those are public suffixes and browsers reject a `Domain` attribute for them. The resolved domain is validated at runtime with a probe cookie and falls back to host-only cookies when rejected.
 - Optional environment variables to override:
   - `VITE_COOKIE_DOMAIN` - Explicit domain (rarely needed)
   - `VITE_COOKIE_SAMESITE` - Defaults to 'Lax'
@@ -258,6 +259,10 @@ Session cookie configuration is infrastructure-level config that should be set a
 | `example.com` | `.example.com` | All `*.example.com` subdomains |
 | `localhost` | (none) | `localhost` only |
 | `127.0.0.1` | (none) | `127.0.0.1` only |
+| `saltbo.github.io` | (none) | `saltbo.github.io` only (public suffix) |
+| `app.pages.dev` | (none) | `app.pages.dev` only (public suffix) |
+
+A rejected domain is worse than no SSO: the browser drops every cookie, so neither the session nor the PKCE code verifier persists and login fails with "PKCE code verifier not found in storage".
 
 ### Theme Color Injection
 Theme colors must be applied **after** config is loaded:
@@ -285,9 +290,9 @@ Admin check happens at **route level** (beforeLoad) and in **components** (for c
 
 Tests use Vitest + React Testing Library:
 ```bash
-npm test                 # Run all tests
-npm test -- --watch      # Watch mode
-npm test -- <file>       # Run specific test file
+pnpm test                 # Run all tests
+pnpm test -- --watch      # Watch mode
+pnpm test -- <file>       # Run specific test file
 ```
 
 Test files should be colocated with source files (currently none exist - add as needed).
@@ -334,7 +339,7 @@ This project supports cross-subdomain Single Sign-On. For detailed integration g
 **Recommended Platform:** Cloudflare Pages (supports static site + edge functions)
 
 **Build Settings:**
-- Build command: `npm run build`
+- Build command: `pnpm run build`
 - Output directory: `dist`
 - Framework preset: Vite
 

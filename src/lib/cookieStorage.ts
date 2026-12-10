@@ -8,6 +8,14 @@
  * - auth.example.com → cookie domain: .example.com (auto SSO)
  * - example.com → cookie domain: .example.com
  * - localhost → cookie domain: (none) - current host only
+ * - saltbo.github.io → cookie domain: (none) - platform domains such as
+ *   github.io / pages.dev / vercel.app are public suffixes, browsers reject
+ *   a Domain attribute for them, so we fall back to host-only cookies
+ *
+ * The resolved domain is verified at runtime with a probe cookie: if the
+ * browser refuses the Domain attribute, every write (session AND the PKCE
+ * code verifier) would be silently dropped, which surfaces as
+ * "PKCE code verifier not found in storage". We therefore fall back instead.
  *
  * Optional environment variables (to override defaults):
  * - VITE_COOKIE_DOMAIN: Explicit cookie domain (e.g., '.example.com')
@@ -29,6 +37,12 @@ const COOKIE_EXPIRES = Number(import.meta.env.VITE_COOKIE_EXPIRES) || 30
 const isProduction = import.meta.env.PROD
 const isSecure = window.location.protocol === 'https:'
 
+/** Marker value stored under the base key when the session is split */
+const SPLIT_MARKER = 'split'
+
+/** Parts used to split a session into small cookies */
+const SPLIT_PARTS = ['at', 'rt', 'user', 'meta'] as const
+
 /**
  * Extract root domain from hostname for cross-subdomain cookies
  * Examples:
@@ -36,8 +50,12 @@ const isSecure = window.location.protocol === 'https:'
  * - example.com -> .example.com
  * - localhost -> undefined (no domain attribute)
  * - 127.0.0.1 -> undefined (no domain attribute)
+ *
+ * Note: this is a best-effort guess. Multi-level public suffixes
+ * (github.io, pages.dev, vercel.app, ...) cannot be detected reliably here,
+ * so the result is validated with a probe cookie in resolveCookieDomain().
  */
-function extractRootDomain(hostname: string): string | undefined {
+export function extractRootDomain(hostname: string): string | undefined {
   // Localhost or IP address - don't set domain attribute
   if (
     hostname === 'localhost' ||
@@ -62,21 +80,69 @@ function extractRootDomain(hostname: string): string | undefined {
   return rootDomain
 }
 
+function buildCookieOptions(domain: string | undefined): Cookies.CookieAttributes {
+  return {
+    expires: COOKIE_EXPIRES,
+    path: '/',
+    domain,
+    sameSite: COOKIE_SAMESITE,
+    secure: isProduction && isSecure,
+  }
+}
+
 /**
- * Resolve cookie domain with smart defaults
+ * Ask the browser whether it accepts cookies carrying this Domain attribute.
+ * Browsers silently drop cookies whose domain is a public suffix, so the only
+ * reliable check is a write-then-read round trip.
+ */
+function browserAcceptsDomain(domain: string): boolean {
+  const probeKey = `sb-domain-probe-${Math.random().toString(36).slice(2)}`
+  const options = buildCookieOptions(domain)
+
+  try {
+    Cookies.set(probeKey, '1', options)
+    const accepted = Cookies.get(probeKey) === '1'
+    Cookies.remove(probeKey, options)
+    return accepted
+  } catch {
+    return false
+  }
+}
+
+/** undefined = not resolved yet, null = host-only cookies */
+let cachedDomain: string | null | undefined
+
+/**
+ * Resolve cookie domain with smart defaults and a runtime safety net
  * Priority:
  * 1. VITE_COOKIE_DOMAIN environment variable (explicit config)
  * 2. Auto-extracted root domain (e.g., .example.com for auth.example.com)
- * 3. undefined for localhost/IP (uses current host)
+ * 3. undefined for localhost/IP and for domains the browser refuses
  */
-function resolveCookieDomain(): string | undefined {
-  // Explicit config takes priority
-  if (COOKIE_DOMAIN) {
-    return COOKIE_DOMAIN
+export function resolveCookieDomain(): string | undefined {
+  if (cachedDomain !== undefined) {
+    return cachedDomain ?? undefined
   }
 
-  // Smart default: extract root domain for cross-subdomain SSO
-  return extractRootDomain(window.location.hostname)
+  const candidate = COOKIE_DOMAIN || extractRootDomain(window.location.hostname)
+
+  if (!candidate) {
+    cachedDomain = null
+    return undefined
+  }
+
+  if (browserAcceptsDomain(candidate)) {
+    cachedDomain = candidate
+    return candidate
+  }
+
+  console.warn(
+    `[cookieStorage] Browser rejected the cookie domain "${candidate}" for "${window.location.hostname}" ` +
+      '(public suffixes such as github.io / pages.dev / vercel.app are not allowed). ' +
+      'Falling back to host-only cookies: sessions will not be shared across subdomains.',
+  )
+  cachedDomain = null
+  return undefined
 }
 
 /**
@@ -95,6 +161,19 @@ function isSession(item: unknown): item is Session {
     typeof session.user === 'object' &&
     session.user !== null
   )
+}
+
+/** Remove every storage variant for a key, for both domain and host-only scope */
+function removeAllVariants(key: string): void {
+  const domains = new Set<string | undefined>([resolveCookieDomain(), undefined])
+
+  for (const domain of domains) {
+    const options = buildCookieOptions(domain)
+    for (const part of SPLIT_PARTS) {
+      Cookies.remove(`${key}.${part}`, options)
+    }
+    Cookies.remove(key, options)
+  }
 }
 
 /**
@@ -118,38 +197,49 @@ export const cookieStorage: SupportedStorage = {
   /**
    * Get item from cookie storage
    * Handles split sessions and standard cookies
+   *
+   * Important: a partially written split session must read as `null`.
+   * Returning the "split" marker would make supabase-js treat it as an
+   * invalid session and wipe storage — including the in-flight PKCE code
+   * verifier of an OAuth callback.
    */
   getItem: (key: string): string | null => {
-    // 1. Try retrieving split session (semantic parts)
+    const marker = Cookies.get(key)
     const accessToken = Cookies.get(`${key}.at`)
-    if (accessToken) {
-      const refreshToken = Cookies.get(`${key}.rt`)
-      const userStr = Cookies.get(`${key}.user`)
-      const metaStr = Cookies.get(`${key}.meta`)
+    const refreshToken = Cookies.get(`${key}.rt`)
+    const userStr = Cookies.get(`${key}.user`)
+    const metaStr = Cookies.get(`${key}.meta`)
 
-      if (refreshToken && userStr && metaStr) {
-        try {
-          const user = JSON.parse(userStr) as User
-          const meta = JSON.parse(metaStr) as Partial<Session>
-          
-          const session: Session = {
-            access_token: accessToken,
-            refresh_token: refreshToken,
-            user,
-            token_type: meta.token_type || 'bearer',
-            expires_in: meta.expires_in || 3600,
-            expires_at: meta.expires_at,
-            ...meta
-          }
-          return JSON.stringify(session)
-        } catch (e) {
-          console.error('[cookieStorage] Failed to reconstruct split session', e)
+    // 1. Split session with all parts present
+    if (accessToken && refreshToken && userStr && metaStr) {
+      try {
+        const user = JSON.parse(userStr) as User
+        const meta = JSON.parse(metaStr) as Partial<Session>
+
+        const session: Session = {
+          access_token: accessToken,
+          refresh_token: refreshToken,
+          user,
+          token_type: meta.token_type || 'bearer',
+          expires_in: meta.expires_in || 3600,
+          expires_at: meta.expires_at,
+          ...meta,
         }
+        return JSON.stringify(session)
+      } catch (e) {
+        console.error('[cookieStorage] Failed to reconstruct split session', e)
+        return null
       }
     }
 
-    // 2. Fallback: Standard cookie
-    return Cookies.get(key) || null
+    // 2. Incomplete / stale split state - report "no session"
+    if (marker === SPLIT_MARKER || accessToken || refreshToken || userStr || metaStr) {
+      console.warn('[cookieStorage] Incomplete split session found, ignoring it', key)
+      return null
+    }
+
+    // 3. Standard cookie
+    return marker || null
   },
 
   /**
@@ -157,44 +247,37 @@ export const cookieStorage: SupportedStorage = {
    * intelligently splits Supabase session JSON to avoid size limits
    */
   setItem: (key: string, value: string): void => {
-    const domain = resolveCookieDomain()
-    const cookieOptions = {
-      expires: COOKIE_EXPIRES,
-      path: '/',
-      domain: domain,
-      sameSite: COOKIE_SAMESITE as any,
-      secure: isProduction && isSecure,
-    }
+    const cookieOptions = buildCookieOptions(resolveCookieDomain())
 
     try {
       // Attempt to parse as Session JSON
       const session = JSON.parse(value) as unknown
-      
+
       // Check if it looks like a Supabase session using type guard
       if (isSession(session)) {
         // Destructure to separate large fields
         // eslint-disable-next-line @typescript-eslint/no-unused-vars
         const { access_token, refresh_token, user, ...rest } = session
 
-        // Store parts in separate cookies
+        // Store parts in separate cookies, marker last so a partial write
+        // is never mistaken for a complete session
         Cookies.set(`${key}.at`, access_token, cookieOptions)
         Cookies.set(`${key}.rt`, refresh_token, cookieOptions)
         Cookies.set(`${key}.user`, JSON.stringify(user), cookieOptions)
         Cookies.set(`${key}.meta`, JSON.stringify(rest), cookieOptions)
-        
-        // Marker to indicate split mode
-        Cookies.set(key, 'split', cookieOptions)
+
+        Cookies.set(key, SPLIT_MARKER, cookieOptions)
         return
       }
     } catch (e) {
       // Not JSON or not a session object, proceed to standard storage
     }
 
-    // Standard storage (fallback for non-session values)
+    // Standard storage (fallback for non-session values, e.g. the PKCE verifier)
     if (value.length <= 3000) {
       Cookies.set(key, value, cookieOptions)
     } else {
-      console.warn('[cookieStorage] Value too large for single cookie and not a valid session JSON. Saving failed.', key)
+      console.error('[cookieStorage] Value too large for a single cookie. Saving failed.', key)
     }
   },
 
@@ -203,22 +286,7 @@ export const cookieStorage: SupportedStorage = {
    * Cleans up all storage variants
    */
   removeItem: (key: string): void => {
-    const domain = resolveCookieDomain()
-    const removeOptions = {
-      path: '/',
-      domain: domain,
-      sameSite: COOKIE_SAMESITE as any,
-      secure: isProduction && isSecure,
-    }
-
-    // Remove split session parts
-    Cookies.remove(`${key}.at`, removeOptions)
-    Cookies.remove(`${key}.rt`, removeOptions)
-    Cookies.remove(`${key}.user`, removeOptions)
-    Cookies.remove(`${key}.meta`, removeOptions)
-
-    // Remove standard/marker cookie
-    Cookies.remove(key, removeOptions)
+    removeAllVariants(key)
   },
 }
 
