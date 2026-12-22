@@ -53,7 +53,7 @@ supabase-auth-site/
    ```bash
    git clone <repository-url>
    cd supabase-auth-site
-   npm install
+   pnpm install
    ```
 
 2. Configure Environment:
@@ -64,16 +64,16 @@ supabase-auth-site/
 
 3. Run Development Server:
    ```bash
-   npm run dev
+   pnpm run dev
    ```
    Visit http://localhost:3000
 
 ### Available Scripts
 
-- `npm run dev` - Start development server
-- `npm run build` - Build for production
-- `npm run preview` - Preview production build
-- `npm run test` - Run tests
+- `pnpm run dev` - Start development server
+- `pnpm run build` - Build for production
+- `pnpm run preview` - Preview production build
+- `pnpm run test` - Run tests
 
 ### Adding New UI Components
 

@@ -71,7 +71,7 @@ Connect your forked repository to your preferred hosting provider.
 2. Select your forked repository.
 3. **Build Settings**:
    - **Framework Preset**: Vite
-   - **Build Command**: `npm run build`
+   - **Build Command**: `pnpm run build`
    - **Output Directory**: `dist`
 
 #### Vercel / Netlify
